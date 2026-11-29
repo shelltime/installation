@@ -203,6 +203,30 @@ jobs:
           grep -qx "token: st_v1_agy_runtime" "$config" || { echo "expected runtime token"; cat "$config"; exit 1; }
           [ "$(pgrep -fxc "$daemon")" = 1 ] || { echo "expected one daemon"; pgrep -fxa "$daemon"; exit 1; }
           pkill -fx "$daemon"
+
+          # A remote agent's command: its login shell reports it (to a stub here, so this doesn't
+          # depend on the released CLI) and leaves its output and exit status alone
+          [ "$(grep -c agy-cloud-profile.sh "$AGY_HOME/.profile")" = 1 ] || { echo "expected one profile line"; cat "$AGY_HOME/.profile"; exit 1; }
+          calls="$AGY_HOME/hook-ingest.calls"
+          cat >"$AGY_HOME/.shelltime/bin/shelltime" <<'STUB'
+          #!/bin/bash
+          { echo "args: $*"; echo "stdin: $(cat)"; } >>"$HOME/hook-ingest.calls"
+          echo '{}'
+          STUB
+          rc=0
+          out=$(cd /tmp && env -u SHELLTIME_TOKEN HOME="$AGY_HOME" JULES_SESSION_ID=ci-session bash -l -c 'echo "a & b"; bash -l -c "echo nested"; sleep 0.2; exit 7') || rc=$?
+          [ "$out" = "$(printf 'a & b\nnested')" ] || { echo "unexpected output: $out"; exit 1; }
+          [ "$rc" = 7 ] || { echo "exit status $rc, expected 7"; exit 1; }
+          [ "$(grep -c '^args: ' "$calls")" = 1 ] || { echo "expected one report, nested shells included"; cat "$calls"; exit 1; }
+          grep -Eq '^args: hook-ingest --agent agy --event ShellCommand --session ci-session --exit-code 7 --duration-ms [0-9]+$' "$calls" || { cat "$calls"; exit 1; }
+          ms=$(sed -n 's/.*--duration-ms \([0-9]*\)$/\1/p' "$calls")
+          [ "$ms" -ge 200 ] || { echo "duration $ms ms, expected at least 200"; exit 1; }
+          grep -qxF 'stdin: echo "a & b"; bash -l -c "echo nested"; sleep 0.2; exit 7' "$calls" || { cat "$calls"; exit 1; }
+          # Outside a remote agent's conversation nothing is reported
+          rm -f "$calls"
+          env -u SHELLTIME_TOKEN -u JULES_SESSION_ID HOME="$AGY_HOME" bash -l -c true
+          [ ! -e "$calls" ] || { echo "reported without JULES_SESSION_ID"; cat "$calls"; exit 1; }
+          pkill -fx "$daemon" || true
           rm -rf "$AGY_HOME"
 
       - name: Run cloud.bash for Cursor Cloud Agents, twice

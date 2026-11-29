@@ -25,12 +25,19 @@
 #
 # Antigravity cloud:
 #   Pass your ShellTime API token in SHELLTIME_TOKEN (exported in the setup
-#   script or set in the project's environment variables) and commit
-#   .agents/hooks.json to your repository (`shelltime agy install`). Setup
-#   installs the CLI and daemon, saves SHELLTIME_TOKEN if present, and adds a
-#   SessionStart hook in ~/.gemini/config/hooks.json (group "shelltime-cloud")
-#   that signs in (when SHELLTIME_TOKEN is in the session env) and starts the
-#   daemon in every session.
+#   script or set in the project's environment variables). Setup installs the
+#   CLI and daemon and saves SHELLTIME_TOKEN if present.
+#   A remote agent (antigravity.google.com/remote) runs outside its VM: it sends
+#   each command in as `bash -l -c <command>` with JULES_SESSION_ID set and runs
+#   no hook there. So setup adds a line to the login profile bash reads
+#   (~/.bash_profile, ~/.bash_login or ~/.profile) that sources
+#   ~/.shelltime/bin/agy-cloud-profile.sh, which reports each command when its
+#   shell exits (`shelltime hook-ingest --event ShellCommand`) and starts the
+#   daemon. Prompts, replies and tokens never reach the VM.
+#   Where Antigravity does run hooks in the VM, commit .agents/hooks.json to
+#   your repository (`shelltime agy install`); setup also adds a SessionStart
+#   hook in ~/.gemini/config/hooks.json (group "shelltime-cloud") that signs in
+#   (when SHELLTIME_TOKEN is in the session env) and starts the daemon.
 #
 # Cursor Cloud Agents:
 #   Add SHELLTIME_TOKEN and SHELLTIME_CLOUD=true to your environment secrets
@@ -60,6 +67,8 @@ CLAUDE_HOOK_PATH=""
 CLAUDE_SETTINGS_PATH=""
 AGY_HOOK_PATH=""
 AGY_HOOKS_PATH=""
+AGY_PROFILE_PATH=""
+LOGIN_PROFILE_PATH=""
 
 # A setup script that exits non-zero keeps the environment's sessions from
 # starting, so a failure is reported here and never passed on.
@@ -144,6 +153,7 @@ detect_cloud_env() {
     CLAUDE_SETTINGS_PATH="$TARGET_HOME/.claude/settings.json"
     AGY_HOOK_PATH="$ST_DIR/bin/agy-cloud-session-start.sh"
     AGY_HOOKS_PATH="$TARGET_HOME/.gemini/config/hooks.json"
+    AGY_PROFILE_PATH="$ST_DIR/bin/agy-cloud-profile.sh"
 }
 
 # 1. CLI and daemon, where install.bash puts them (the ShellTime mod and
@@ -283,6 +293,55 @@ with open(path + ".tmp", "w", encoding="utf-8") as f:
     fi
 }
 
+# 3c. Antigravity remote agents: the login shell reports each command. The
+# script is sourced, so it runs in the agent's shell: it must print nothing and
+# leave the command's exit status alone. Shells the command starts are part of
+# it (SHELLTIME_AGY_COMMAND). Without EPOCHREALTIME (bash < 5) there is no
+# duration. The command is recorded before the daemon is started: without a
+# daemon it goes to the pending file, which a starting daemon sends first.
+install_agy_shell_profile() {
+    cat >"$AGY_PROFILE_PATH" <<'EOF'
+# Sourced by bash login shells, installed by ShellTime's cloud.bash. An
+# Antigravity remote agent runs outside its VM: it sends each command in as
+# `bash -l -c <command>` with JULES_SESSION_ID naming the conversation, and
+# runs no hook here. So this shell reports its command to ShellTime when it
+# exits. It prints nothing and leaves the command's exit status as it was.
+if [ -n "${JULES_SESSION_ID:-}" ] && [ -n "${BASH_EXECUTION_STRING:-}" ] &&
+    [ -z "${SHELLTIME_AGY_COMMAND:-}" ] && [ -x "$HOME/.shelltime/bin/shelltime" ]; then
+    export SHELLTIME_AGY_COMMAND=1
+    __shelltime_agy_start=${EPOCHREALTIME:-}
+    __shelltime_agy_report() {
+        local status=$? st="$HOME/.shelltime" ms=
+        set +eu
+        if [ -n "$__shelltime_agy_start" ] && [ -n "${EPOCHREALTIME:-}" ]; then
+            ms=$(( (10#${EPOCHREALTIME//[!0-9]/} - 10#${__shelltime_agy_start//[!0-9]/}) / 1000 ))
+        fi
+        printf '%s' "$BASH_EXECUTION_STRING" | "$st/bin/shelltime" hook-ingest --agent agy --event ShellCommand \
+            --session "$JULES_SESSION_ID" --exit-code "$status" ${ms:+--duration-ms "$ms"} >/dev/null 2>&1
+        "$st/bin/cloud-start.sh" >/dev/null 2>&1 </dev/null
+        return "$status"
+    }
+    trap __shelltime_agy_report EXIT
+fi
+EOF
+
+    # bash reads the first of these that exists; sh never reads the script
+    local name
+    LOGIN_PROFILE_PATH="$TARGET_HOME/.profile"
+    for name in .bash_profile .bash_login .profile; do
+        if [ -f "$TARGET_HOME/$name" ]; then
+            LOGIN_PROFILE_PATH="$TARGET_HOME/$name"
+            break
+        fi
+    done
+    # An earlier run's line stays the only one
+    if ! grep -qF "agy-cloud-profile.sh" "$LOGIN_PROFILE_PATH" 2>/dev/null; then
+        printf '\n# ShellTime: record the commands an Antigravity remote agent runs\n%s\n' \
+            'if [ -n "$BASH_VERSION" ] && [ -r "$HOME/.shelltime/bin/agy-cloud-profile.sh" ]; then . "$HOME/.shelltime/bin/agy-cloud-profile.sh"; fi' \
+            >>"$LOGIN_PROFILE_PATH"
+    fi
+}
+
 # 4. When setup ran as root on behalf of `antigravity`, hand ownership of the
 # files we created to that user so the runtime hooks and daemon can read config.
 fix_ownership() {
@@ -296,6 +355,7 @@ fix_ownership() {
     chown -h "$TARGET_USER:$group" "$TARGET_HOME/.local/bin/shelltime" 2>/dev/null || true
     if [ "$IS_AGY_CLOUD" = true ]; then
         chown "$TARGET_USER:$group" "$TARGET_HOME/.gemini" "$TARGET_HOME/.gemini/config" "$AGY_HOOKS_PATH" 2>/dev/null || true
+        chown "$TARGET_USER:$group" "$LOGIN_PROFILE_PATH" 2>/dev/null || true
     fi
     if [ "$IS_CLAUDE_CLOUD" = true ]; then
         chown "$TARGET_USER:$group" "$TARGET_HOME/.claude" "$CLAUDE_SETTINGS_PATH" 2>/dev/null || true
@@ -320,6 +380,7 @@ main() {
 
     if [ "$IS_AGY_CLOUD" = true ]; then
         install_agy_session_hook
+        install_agy_shell_profile
     fi
 
     fix_ownership
@@ -334,7 +395,7 @@ main() {
     if [ "$IS_CLAUDE_CLOUD" = true ] && [ "$IS_AGY_CLOUD" = false ] && [ "$IS_CURSOR_CLOUD" = false ]; then
         echo "ShellTime is installed; Claude Code sessions will be tracked once your ShellTime token is a network secret for api.shelltime.xyz"
     elif [ "$IS_AGY_CLOUD" = true ] && [ "$IS_CLAUDE_CLOUD" = false ] && [ "$IS_CURSOR_CLOUD" = false ]; then
-        echo "ShellTime is installed; Antigravity sessions will be tracked (ensure .agents/hooks.json is committed in your repo)"
+        echo "ShellTime is installed; Antigravity sessions will be tracked (remote agents' commands through the login shell; elsewhere commit .agents/hooks.json)"
     elif [ "$IS_CURSOR_CLOUD" = true ] && [ "$IS_CLAUDE_CLOUD" = false ] && [ "$IS_AGY_CLOUD" = false ]; then
         echo "ShellTime is installed; Cursor Cloud Agent sessions will be tracked (run ~/.shelltime/bin/cloud-start.sh in your start step and ensure .cursor/hooks.json is committed in your repo)"
     else
