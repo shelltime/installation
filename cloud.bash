@@ -296,9 +296,13 @@ with open(path + ".tmp", "w", encoding="utf-8") as f:
 # 3c. Antigravity remote agents: the login shell reports each command. The
 # script is sourced, so it runs in the agent's shell: it must print nothing and
 # leave the command's exit status alone. Shells the command starts are part of
-# it (SHELLTIME_AGY_COMMAND). Without EPOCHREALTIME (bash < 5) there is no
-# duration. The command is recorded before the daemon is started: without a
-# daemon it goes to the pending file, which a starting daemon sends first.
+# it (SHELLTIME_AGY_COMMAND), and so is a second profile sourcing it. Without
+# EPOCHREALTIME (bash < 5) there is no duration. The command is recorded first
+# (hook-ingest is bounded: no network, its waits are under a second), so
+# without a daemon it goes to the pending file, which a starting daemon sends
+# first; cloud-start.sh then runs detached, so the command never waits for a
+# sign-in or the daemon's start. A command that execs, sets its own EXIT trap or
+# is killed with SIGKILL is not reported.
 install_agy_shell_profile() {
     cat >"$AGY_PROFILE_PATH" <<'EOF'
 # Sourced by bash login shells, installed by ShellTime's cloud.bash. An
@@ -318,15 +322,24 @@ if [ -n "${JULES_SESSION_ID:-}" ] && [ -n "${BASH_EXECUTION_STRING:-}" ] &&
         fi
         printf '%s' "$BASH_EXECUTION_STRING" | "$st/bin/shelltime" hook-ingest --agent agy --event ShellCommand \
             --session "$JULES_SESSION_ID" --exit-code "$status" ${ms:+--duration-ms "$ms"} >/dev/null 2>&1
-        "$st/bin/cloud-start.sh" >/dev/null 2>&1 </dev/null
+        ("$st/bin/cloud-start.sh" >/dev/null 2>&1 </dev/null &)
         return "$status"
     }
     trap __shelltime_agy_report EXIT
 fi
 EOF
 
-    # bash reads the first of these that exists; sh never reads the script
-    local name
+    # A bash login shell reads /etc/profile, which sources /etc/profile.d, then
+    # the first of ~/.bash_profile, ~/.bash_login and ~/.profile that exists. sh
+    # never reads the script.
+    local name comment line
+    comment='# ShellTime: record the commands an Antigravity remote agent runs'
+    line='if [ -n "$BASH_VERSION" ] && [ -r "$HOME/.shelltime/bin/agy-cloud-profile.sh" ]; then . "$HOME/.shelltime/bin/agy-cloud-profile.sh"; fi'
+    # Still read when a tool creates a ~/.bash_profile later, which would hide
+    # the line in ~/.profile
+    if [ -d /etc/profile.d ] && [ -w /etc/profile.d ]; then
+        printf '%s\n%s\n' "$comment" "$line" >/etc/profile.d/shelltime-agy-cloud.sh
+    fi
     LOGIN_PROFILE_PATH="$TARGET_HOME/.profile"
     for name in .bash_profile .bash_login .profile; do
         if [ -f "$TARGET_HOME/$name" ]; then
@@ -336,9 +349,7 @@ EOF
     done
     # An earlier run's line stays the only one
     if ! grep -qF "agy-cloud-profile.sh" "$LOGIN_PROFILE_PATH" 2>/dev/null; then
-        printf '\n# ShellTime: record the commands an Antigravity remote agent runs\n%s\n' \
-            'if [ -n "$BASH_VERSION" ] && [ -r "$HOME/.shelltime/bin/agy-cloud-profile.sh" ]; then . "$HOME/.shelltime/bin/agy-cloud-profile.sh"; fi' \
-            >>"$LOGIN_PROFILE_PATH"
+        printf '\n%s\n%s\n' "$comment" "$line" >>"$LOGIN_PROFILE_PATH"
     fi
 }
 
