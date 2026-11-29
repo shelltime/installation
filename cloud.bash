@@ -191,12 +191,18 @@ install_cloud_start_script() {
 export SHELLTIME_CLOUD=true
 st="$HOME/.shelltime"
 mkdir -p "$st/logs"
+# One at a time: an Antigravity remote agent's commands each start this, often
+# together, and two could both find no daemon and remove each other's socket.
+# The daemon doesn't keep the lock (9>&- below).
+if command -v flock >/dev/null 2>&1 && exec 9>"$st/cloud-start.lock"; then
+    flock -w 10 9 || exit 0
+fi
 if [ -n "${SHELLTIME_TOKEN:-}" ] && ! grep -qF -- "$SHELLTIME_TOKEN" "$st/config.yaml" 2>/dev/null; then
     "$st/bin/shelltime" auth --token "$SHELLTIME_TOKEN" >/dev/null 2>&1 || true
 fi
 if [ -f "$st/config.yaml" ] && ! pgrep -fx "$st/bin/shelltime-daemon" >/dev/null 2>&1; then
     rm -f /tmp/shelltime.sock
-    setsid nohup "$st/bin/shelltime-daemon" >>"$st/logs/shelltime-daemon.log" 2>&1 </dev/null &
+    setsid nohup "$st/bin/shelltime-daemon" >>"$st/logs/shelltime-daemon.log" 2>&1 </dev/null 9>&- &
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         [ -S /tmp/shelltime.sock ] && break
         sleep 0.1 2>/dev/null || sleep 1
@@ -315,14 +321,14 @@ if [ -n "${JULES_SESSION_ID:-}" ] && [ -n "${BASH_EXECUTION_STRING:-}" ] &&
     export SHELLTIME_AGY_COMMAND=1
     __shelltime_agy_start=${EPOCHREALTIME:-}
     __shelltime_agy_report() {
-        local status=$? st="$HOME/.shelltime" ms=
-        set +eu
+        local status=$? st="$HOME/.shelltime" ms= IFS=$' \t\n'
+        set +euf
         if [ -n "$__shelltime_agy_start" ] && [ -n "${EPOCHREALTIME:-}" ]; then
             ms=$(( (10#${EPOCHREALTIME//[!0-9]/} - 10#${__shelltime_agy_start//[!0-9]/}) / 1000 ))
         fi
-        printf '%s' "$BASH_EXECUTION_STRING" | "$st/bin/shelltime" hook-ingest --agent agy --event ShellCommand \
-            --session "$JULES_SESSION_ID" --exit-code "$status" ${ms:+--duration-ms "$ms"} >/dev/null 2>&1
-        ("$st/bin/cloud-start.sh" >/dev/null 2>&1 </dev/null &)
+        printf '%s' "$BASH_EXECUTION_STRING" | SHELLTIME_CLOUD=true "$st/bin/shelltime" hook-ingest --agent agy \
+            --event ShellCommand --session "$JULES_SESSION_ID" --exit-code "$status" ${ms:+--duration-ms "$ms"} >/dev/null 2>&1
+        (unset SHELLTIME_AGY_COMMAND JULES_SESSION_ID; "$st/bin/cloud-start.sh" >/dev/null 2>&1 </dev/null &)
         return "$status"
     }
     trap __shelltime_agy_report EXIT
@@ -337,8 +343,10 @@ EOF
     line='if [ -n "$BASH_VERSION" ] && [ -r "$HOME/.shelltime/bin/agy-cloud-profile.sh" ]; then . "$HOME/.shelltime/bin/agy-cloud-profile.sh"; fi'
     # Still read when a tool creates a ~/.bash_profile later, which would hide
     # the line in ~/.profile
+    # Best effort: a profile we can't write must not stop the rest of setup
     if [ -d /etc/profile.d ] && [ -w /etc/profile.d ]; then
-        printf '%s\n%s\n' "$comment" "$line" >/etc/profile.d/shelltime-agy-cloud.sh
+        printf '%s\n%s\n' "$comment" "$line" >/etc/profile.d/shelltime-agy-cloud.sh ||
+            echo "Couldn't write /etc/profile.d/shelltime-agy-cloud.sh" >&2
     fi
     LOGIN_PROFILE_PATH="$TARGET_HOME/.profile"
     for name in .bash_profile .bash_login .profile; do
@@ -349,7 +357,8 @@ EOF
     done
     # An earlier run's line stays the only one
     if ! grep -qF "agy-cloud-profile.sh" "$LOGIN_PROFILE_PATH" 2>/dev/null; then
-        printf '\n%s\n%s\n' "$comment" "$line" >>"$LOGIN_PROFILE_PATH"
+        printf '\n%s\n%s\n' "$comment" "$line" >>"$LOGIN_PROFILE_PATH" ||
+            echo "Couldn't add ShellTime to $LOGIN_PROFILE_PATH; Antigravity remote agent commands won't be tracked" >&2
     fi
 }
 
