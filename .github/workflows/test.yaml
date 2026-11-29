@@ -173,6 +173,13 @@ jobs:
             echo "$out"
             echo "$out" | grep -q "ShellTime is installed; Antigravity sessions" || { echo "run $run did not finish"; exit 1; }
           done
+          # Without a login profile the line goes into a new ~/.profile, once
+          [ "$(grep -c agy-cloud-profile.sh "$AGY_HOME/.profile")" = 1 ] || { echo "expected one line in .profile"; cat "$AGY_HOME/.profile"; exit 1; }
+          # With one, into the first bash reads
+          echo '# existing' >"$AGY_HOME/.bash_login"
+          out=$(cat ./cloud.bash | env -u CLAUDE_CODE_REMOTE HOME="$AGY_HOME" SHELLTIME_CLOUD=true SHELLTIME_TOKEN=st_v1_agy_setup bash 2>&1) || { echo "$out"; echo "cloud.bash exited non-zero"; exit 1; }
+          [ "$(grep -c agy-cloud-profile.sh "$AGY_HOME/.bash_login")" = 1 ] || { echo "expected one line in .bash_login"; cat "$AGY_HOME/.bash_login"; exit 1; }
+          [ "$(grep -c agy-cloud-profile.sh "$AGY_HOME/.profile")" = 1 ] || { echo "expected .profile unchanged"; cat "$AGY_HOME/.profile"; exit 1; }
 
           hook="$AGY_HOME/.shelltime/bin/agy-cloud-session-start.sh"
           hooks_json="$AGY_HOME/.gemini/config/hooks.json"
@@ -203,6 +210,47 @@ jobs:
           grep -qx "token: st_v1_agy_runtime" "$config" || { echo "expected runtime token"; cat "$config"; exit 1; }
           [ "$(pgrep -fxc "$daemon")" = 1 ] || { echo "expected one daemon"; pgrep -fxa "$daemon"; exit 1; }
           pkill -fx "$daemon"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -fx "$daemon" >/dev/null || break; sleep 0.5; done
+
+          # Commands that start it together (each remote agent command does) start one daemon, which keeps its socket
+          for _ in 1 2 3 4; do env -u SHELLTIME_TOKEN HOME="$AGY_HOME" "$AGY_HOME/.shelltime/bin/cloud-start.sh" & done
+          wait
+          [ "$(pgrep -fxc "$daemon")" = 1 ] || { echo "expected one daemon"; pgrep -fxa "$daemon"; exit 1; }
+          [ -S /tmp/shelltime.sock ] || { echo "daemon socket missing"; cat "$AGY_HOME/.shelltime/logs/shelltime-daemon.log"; exit 1; }
+          pkill -fx "$daemon"
+
+          # A remote agent's command: its login shell reports it (to stubs here, so this doesn't
+          # depend on the released CLI), leaves its output and exit status alone, and doesn't
+          # wait for the daemon's start
+          calls="$AGY_HOME/hook-ingest.calls"
+          cat >"$AGY_HOME/.shelltime/bin/shelltime" <<'STUB'
+          #!/bin/bash
+          { echo "args: $*"; echo "stdin: $(cat)"; } >>"$HOME/hook-ingest.calls"
+          echo '{}'
+          STUB
+          cat >"$AGY_HOME/.shelltime/bin/cloud-start.sh" <<'STUB'
+          #!/bin/bash
+          sleep 3
+          echo "cloud-start" >>"$HOME/hook-ingest.calls"
+          STUB
+          rc=0
+          started=$(date +%s)
+          out=$(cd /tmp && env -u SHELLTIME_TOKEN HOME="$AGY_HOME" JULES_SESSION_ID=ci-session bash -l -c 'echo "a & b"; bash -l -c "echo nested"; sleep 0.2; exit 7') || rc=$?
+          [ $(( $(date +%s) - started )) -lt 3 ] || { echo "the command waited for cloud-start.sh"; exit 1; }
+          [ "$out" = "$(printf 'a & b\nnested')" ] || { echo "unexpected output: $out"; exit 1; }
+          [ "$rc" = 7 ] || { echo "exit status $rc, expected 7"; exit 1; }
+          for _ in 1 2 3 4 5 6 7 8 9 10; do grep -qx cloud-start "$calls" && break; sleep 1; done
+          grep -qx cloud-start "$calls" || { echo "cloud-start.sh never ran"; cat "$calls"; exit 1; }
+          [ "$(grep -c '^args: ' "$calls")" = 1 ] || { echo "expected one report, nested shells included"; cat "$calls"; exit 1; }
+          grep -Eq '^args: hook-ingest --agent agy --event ShellCommand --session ci-session --exit-code 7 --duration-ms [0-9]+$' "$calls" || { cat "$calls"; exit 1; }
+          ms=$(sed -n 's/.*--duration-ms \([0-9]*\)$/\1/p' "$calls")
+          [ "$ms" -ge 200 ] || { echo "duration $ms ms, expected at least 200"; exit 1; }
+          grep -qxF 'stdin: echo "a & b"; bash -l -c "echo nested"; sleep 0.2; exit 7' "$calls" || { cat "$calls"; exit 1; }
+          # Outside a remote agent's conversation nothing is reported
+          rm -f "$calls"
+          env -u SHELLTIME_TOKEN -u JULES_SESSION_ID HOME="$AGY_HOME" bash -l -c true
+          sleep 4
+          [ ! -e "$calls" ] || { echo "reported without JULES_SESSION_ID"; cat "$calls"; exit 1; }
           rm -rf "$AGY_HOME"
 
       - name: Run cloud.bash for Cursor Cloud Agents, twice
